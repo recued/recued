@@ -1,6 +1,8 @@
 [Demo](https://demo.recued.com) | [Documentation](https://recued.com/docs) | [Marketplace](https://recued.com/packs)
 
 # Recued
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-recued-recued-6adbbbec/badge.svg)](https://www.tensorblock.co/mcp/servers/github-recued-recued-6adbbbec)
+
 
 Give an AI agent the key to your email or CRM, and it can do anything that
 key allows. Recued is a self-hosted gateway between AI agents and your
