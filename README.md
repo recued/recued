@@ -2,6 +2,8 @@
 
 # Recued
 
+[![recued/recued MCP server](https://glama.ai/mcp/servers/recued/recued/badges/score.svg)](https://glama.ai/mcp/servers/recued/recued)
+
 Give an AI agent the key to your email or CRM, and it can do anything that
 key allows. Recued is a self-hosted gateway between AI agents and your
 accounts, and the agent never gets the key. It gets only the tools you grant
