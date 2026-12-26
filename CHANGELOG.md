@@ -23,231 +23,54 @@ instead of IDs, and amounts in their own currency.
 
 ### Before you update
 
-- **Take the updates for your recipes and packs.** Nearly every shipped recipe and pack has one,
-  because nearly all were corrected. Many read a service's answer in the wrong place, so a table was
-  empty or a count was wrong, and nothing said so. Others asked for a box that you may leave blank,
-  or showed amounts in cents. Forms, approvals and result pages now use plain words. Recued offers
-  the updates on the Packs page and in Discover: press Update. Nineteen packs that bring other packs
-  in, such as Solo Command Center, may offer updates that they missed. After an update, a schedule
-  that you had allowed for good may ask you once more. A copy that you made of a recipe keeps the
-  old mistakes until you copy the updated one again. "Fill Google Docs template fields" and "Fill
-  Google Slides template fields" now leave a placeholder in the document when you leave its box
-  blank.
-- **Update in this order.** First answer the calendar changes that wait for your yes: after the
-  update such an approval may no longer be valid, and you would run the recipe again. Then update
-  Recued, and reload every page of it that is open, on every computer and phone: some pages now
-  compare your change with the newest data before they save it, and that works only when the page
-  and the server come from the same release. The packs come last. The new versions of 64 packs,
-  and of 6 recipes that belong to none, need this release, among them Email - Gmail, Commerce -
-  Shopify, Rental Book, Invoice Book, Quote Pipeline and Client Document Intake: an older Recued
-  says so and changes nothing. Update Body signals before Body signals from Apple Health and Body
-  signals from Oura, and Billable Hours before Invoice Book, because the second pack writes into
-  the records of the first. Update HubSpot before "Solo Business Starter - HubSpot + Stripe" and
-  "Solo Revenue Back Office - HubSpot", which are refused until then.
-- **Update your payment packs together with Recued.** Until you do, the packs for Klarna,
-  GoCardless, Adyen, Brex, Ramp and Etsy show amounts in cents, such as "1000 EUR" for €10.00, and
-  the pack "Subscription Revenue - Chargebee" shows them 100 times too high. Update "Send approved
-  Stripe payment exception follow-up" before you send another one: its email gave the customer an
-  amount that was 100 times too high. Each amount now has its own currency, two currencies are never
-  added into one total, and an amount whose currency is not known has no sign.
-- **Check what some recipes changed before.** Fourteen recipes sent a value that you may not have
-  chosen. Look at Squarespace products (made visible, their sale ended), Heroku dynos (set to
-  Standard-1X), Zoho campaigns (set to "Planning"), Gmail vacation replies (the standard text) and
-  shared tasks (priority "low"). In 34 recipes, a number box that nobody had filled in counted as 0.
-  So look for an amount, stock, price, progress or rate of 0 in Zoho CRM deals, in BigCommerce and
-  Squarespace products and in shared tasks. Once updated, the recipes change only what you chose.
-- **Look again at Expense Ledger exports and project boards.** Expense Ledger could save a reviewed
-  amount as zero, leave rows out of an export of more than 200, and misread card dates that were not
-  written like 2026-12-31. Update the pack, check those months, and open Match receipts before you
-  export one. If you asked an AI to add people, hours or minutes to a project of Federated Projects,
-  open the project's board and add again what is missing there.
-- **Update the HubSpot pack together with your HubSpot recipes.** The new recipes stop with a
-  message when the pack is older. Their totals change once: 25 reports count up to 1,000 deals or
-  leads, where they counted the oldest 250, and amounts are in the currency of the deal or of your
-  account, no longer always in dollars. To see people's names instead of numbers, add the permission
-  `crm.objects.owners.read` to your HubSpot key or app. If you allowed only single HubSpot actions,
-  also allow searching deals and contacts. Enter your state's approved rates in "Insurance Quote
-  Compliance Validator", which no longer brings sample rates, and the stages of your own pipeline in
-  "Stage Requirements Checklist". "Deal Risk Snapshot" now asks an AI when it finds a risk; switch
-  AI off in its settings if you don't want that.
-- **Do not rely on older HubSpot compliance checks.** Five of them said that all was fine whatever
-  their AI had found, and "Document Retention Checker" found every document in order. Update them
-  and run them again. The checks of agency disclosures, marketing assets and compliance filings now
-  use the rules in their settings for every state, so look at those rules first. Remove the two
-  workflows called "Fair Housing Steering Detector" if you installed them. They judged buyers by
-  their surname, and are no longer offered.
-- **A thinking AI model may use more tokens.** It may now write up to 16,000 tokens in one call,
-  where the limit was 4,000 or 8,000, so that its thinking leaves room for the answer. DeepSeek now
-  follows your Thinking setting: Off really stops it, and On makes the model deepseek-chat think,
-  which it did not do before. Leave the setting empty to keep DeepSeek's own default.
-- **A workflow that you start yourself acts at once.** About 250 descriptions said that it would ask
-  you first, and that was not so. They now say what happens. When you run it yourself, it changes or
-  sends at once, unless its AI decided the change. When a chat, an AI app or a schedule runs it,
-  Recued asks you first. To be asked every time, open the action on its pack's Permissions tab and
-  choose Owner, Always.
-- **Some workflows will write to people again.** Look at their schedules before you update them.
-  "Send DeepTutor assignment or exam" had stopped before the first email since August, and emails
-  your class again; around the update it may send one twice or skip one. "Overdue invoice chase"
-  never found an overdue invoice in Xero, and now does. Field Service Day Plan puts visits on hold
-  in severe weather, which it never did, and then emails the customer once; to prevent that, clear
-  the customer email or the sending account of the site. "Chase the missing documents" may remind a
-  client once more about a list that you chased before.
-- **Emails to your customers read differently.** An automation's email ends with "Written by an AI
-  assistant." or "Sent by an AI assistant." where it said "our AI assistant". A line of your own
-  stays: set it under Settings on the automation's page. What an AI writes in a shipped workflow
-  ends without a name, unless you put one in Business context. Reminders that Recued words itself no
-  longer say "we" or "us". Update the packs that write to customers, such as the reply desks, the
-  QuickBooks packs, Job Photo Delivery and Client Document Intake. Their emails then leave no gap
-  where something is missing, and a reply says that something was done only when your own
-  information says so.
-- **An AI's email waits for your yes in more cases.** It waits when something in brackets is still
-  to fill in, in any language, also where you had allowed it to go by itself. If a scheduled email
-  does not arrive, look at Approvals. An AI automation also asks when the text holds letters that
-  draw nothing on a screen, and when the sender's address only looks like one you know, such as
-  `paypa1.com`. If you do know that sender, open them in Contacts, choose Edit, then Save. When a
-  colleague answers an approval email with a question, you are told, and the action waits until they
-  answer or you stop it. Before, it was refused when the time ran out. One reply asks less than
-  before: the one that only tells a tenant that a repair is passed on. Set the automation to "Ask
-  every time" if you want to see each one.
-- **Some of your data changes once after the update.** Emails in Gmail's Trash leave Recued at the
-  first sync, with the facts read from them, as they were always meant to. An appointment with a
-  time that you added in Chat, or that an AI app added, was kept on UTC. The first start moves those
-  to your time zone and names them in a notice, so check them. Repeating events on iCloud, Fastmail
-  and other CalDAV calendars, such as "the first Monday" or every other week, move to their right
-  dates; check plans that you made from the old ones. A contact named after an email address is
-  renamed once: "ada.lindqvist" becomes "Ada Lindqvist".
-- **What you change on a bill, booking or invite now stays.** For that, update the Bills,
-  Subscriptions, Bookings and Calendar Invites packs together with Recued. A bill that you corrected
-  or opened again, and an event that you moved or deleted, then stays as you left it when the same
-  email or invite comes again. After the update, choose "Always allow" again for the automations of
-  these packs. A new value over one that you changed always asks. Subscriptions may also ask to add
-  a commitment for a domain, a certificate or a membership that expires.
-- **Compare the bookings that you approved in Reception's Inbox.** Such a booking may have been
-  saved with a start that is off by the difference between your time zone and UTC: one hour in
-  Paris, eight in Los Angeles, none in London in winter. Compare those bookings with what your
-  visitors asked for. From this release on, a time that you leave alone is saved as the visitor
-  chose it.
-- **Switch on again the schedules that had stopped.** 35 recipes that wait until something is
-  finished or answered, for Asana, ClickUp, GitHub, Jira, Linear, Trello, Zendesk and others, failed
-  whenever there was nothing to wait for. 30 more, for Shortcut, Help Scout, QuickBooks, Vercel and
-  others, had stopped since 26.9.20 with a message such as "must be string", or read nothing. After
-  five failures in a row a schedule switches itself off, and it stays off after the update. Update
-  the recipes, then look in Automation for "Stopped after failures" and switch each one on again.
-  Follow-ups that were stuck may then close, each with a notice.
-- **An automation that starts from an email or an invite may ask once more.** It asks when that
-  email or invite decides which record is changed, as in the automations that propose tasks and
-  commitments or follow up on emails and quotations. Choose "Always allow for this trigger" once,
-  and it runs as before. It also asks each time Recued cannot confirm who sent the email. For a
-  mailbox connected with IMAP, open it under Connections, then Mail, press "Pin it" under Sender
-  check, and send the code that it shows, once. Automations on orders, bills, parcels and bookings
-  now start also when the shop's email leaves a detail out, so a few may ask for the first time.
-  "Turn new form submissions into queue numbers" in Queue Desk asks once more too.
-- **Some automations start, stop or fail in other cases.** A schedule that writes Sunday as 7 now
-  also runs on Sundays. An automation that changes something in Shopify, Wave, Linear or Buffer
-  now fails, with the app's reason, when the app turns the change down; before, it was shown as
-  done. One that saves files tells you about a file it cannot save and keeps running, where it
-  turned itself off. An automation can now start a program that you turned on for yourself, such
-  as a virus scan; one that had stopped for that reason needs switching on again. "Publish one
-  post to your social accounts" posts nothing when Bluesky or Facebook is on without its account.
-  On Windows, a recipe that stopped because a program installed with npm was missing now runs it.
-  Automations on received files, "Extract tasks from mail" and "Triage inbox" leave alone what you
-  send yourself. Approve again a run that you approved before its time, if you set by hand where
-  one of its programs is, or, on Windows, if it uses an MCP server that is started by a program's
-  full path. One whose text holds a date may ask again too.
-- **Recipes follow the time zone of your server.** Check it under Settings → Server → Timezone,
-  above all on a rented server, whose clock is often UTC. If none is saved and your browser's
-  clock differs, Recued asks once which one to use. "Today", "this week", business hours and a
-  time that names no zone are then yours; many recipes counted them in UTC. Something due today is
-  no longer overdue. "Pipeline Metrics" for HubSpot now counts the deals that close in the next 7
-  and 30 days, where it counted overdue ones, and a receipts packet that you run again for a month
-  can list bills that the first one left out. Meetings, tasks and commitments that Recued proposed
-  from your emails before the update may carry a time that was read as UTC, so check those that
-  still wait. In "Google Calendar daily agenda digest", UTC now means your own zone; type Etc/UTC
-  to keep UTC.
-- **More reminders will come, and they come on time.** Reminders for tasks, promises and bookings
-  now come for everything with a date, and at 9:00 AM where only a day is set, instead of at
-  midnight. Alerts before calendar events come on the minute, so you may get some that were skipped
-  before, and an alert saved on an event of Recued's own calendar counts. A birthday from your
-  contacts is named in the reminder; tick Private on it under Yours, Occasions to keep it hidden.
-  Change or turn off each kind in Settings, Approval & notifications.
-- **Some things you allowed for good now change more.** Six recipes that turn a meeting into project
-  work, such as "Turn a Cal.com meeting into project work", now also move a task's deadline. "Start
-  delivery work from a paid Cal.com booking" and "Assess project impact when a Cal.com meeting
-  changes" find work to save again. Your standing yes for "Record your day" now also marks a bill as
-  paid and a booking as completed, and takes something you skipped off the day. "Always" for an AI
-  app or a person's key now covers a recipe's changes to a pack's records and to calendar events,
-  which were refused before. Take a permission back if you want to see each change first.
-- **Look through what each AI app and customer may do.** An AI app or a customer's AI now gets the
-  pack actions that are switched on in its contract, which it was never offered before. An app that
-  you share a pack with also gets the recipes that the pack's author offers to AI, the next time you
-  install, update or share that pack. Open each contract on the Contracts page, look through Actions
-  and Recipes, and switch off what it should not have. The switches now hold for a whole run, also
-  after your yes. A recipe that needs something the contract has off is refused before you are
-  asked; the page lists what each recipe needs. Each key may make 600 calls a minute, where it had
-  60; to keep 60, set `mcp.calls_per_minute` to 60 under `[runtime]` in `config.toml`.
-- **"Read only" for a pack now also holds for the AI in your own chat.** When you install or update
-  a pack at "Read only", the recipes in it that make or change something are turned off for that AI.
-  Choose "Read + write" to keep them. A recipe that you switched yourself stays as you set it.
-  Removing a pack no longer turns recipes on again for that AI; to turn one off, open the Contracts
-  page, then Self (you), Recipes. If you picked single actions of Rental Book or Invoice Book for an
-  AI, also let it search your customers, units and invoices, because some recipes now need that.
-- **Your AI apps may ask again about things you always allowed.** Many tools have a new name in
-  those apps, because some AI services refuse a name with a dot or a slash, and long names are
-  shorter now. Allow the tools again in the app. In Codex this is most tools, in Claude Code only
-  recipes with a long name. Recued itself now asks before an AI app uses a sign-in code from your
-  email, also on sites and for recipes that you always allow. Answer "Always allow codes from …
-  here" once to stop that for one sender. A mailbox connected with IMAP needs its Sender check
-  pinned first.
-- **Signing in to a service now asks for every permission your packs need.** If you made your own
-  app at HubSpot, Pipedrive, Dropbox or SharePoint, first add the permissions that Recued's form
-  lists to that app. Otherwise the service can refuse the sign-in.
-- **Approval messages now show what will be sent.** The question before a recipe runs lists what
-  your yes sends. So the recipients and the text of an email also appear in the messages that Recued
-  sends you in Telegram, Slack or email. Every approval lists every value that the action sends. A
-  value whose name says that it is a password or a key is hidden.
-- **Workflows hide people from their AI step.** The step now gets a stand-in for each of your
-  contacts, and for every email address and link, also in what a pack or a web page brought. The
-  result has the real ones again. A workflow of your own may ask once more for a yes that you gave
-  before. Settings → Privacy turns the stand-ins off. Update Meeting Secretary and the Meeting
-  Outcomes packs to hide the people of a project by name too. A contact whose whole name is a
-  desk's, such as "Support", is now shown by that word; give it a fuller name to keep it hidden.
-- **A script or a schedule that runs shipped recipes may need a change.** Once updated, many recipes
-  give an amount as text with its currency, such as "€1,250.00", where it was a number, and some
-  results keep their table under `rows`. A recipe that used to choose a status, a stage or an amount
-  for you is refused until the script or schedule gives it. Fleet Money takes a price in full, such
-  as 85.00 instead of cents, and a worker's share in percent, both under new field names. It no
-  longer fills in a share of 50% for a new worker.
-- **Check the recipes you wrote yourself.** Open each in the recipe editor and press Validate. A
-  recipe is now refused when it names the vault, or reads your memory without `"requires":
-  ["read_memory"]`. A step stops when it gives a task, a reminder or another record a field that
-  it does not have. A setting left blank is no longer sent, and no longer empties a field; to
-  empty one, write an empty text in the step. This also holds for a saved email draft, and the
-  step then names what stayed. An event needs both its start and its end. A link or a guest that a
-  step did not find no longer takes the others off a record; to take them all off, write an empty
-  list `[]` in the step. An emptied number box and a choice without a default now ask. An amount
-  in cents needs the new step for amounts, or a card shows $125,000.00 for $1,250.00. A step that
-  prints a plain date, such as a due date, needs `"time_zone": "UTC"`, or it can show the day
-  before. An AI step reads a time written out, not as a long number. A filter that names no field
-  now tests each item of a plain list. A read of a day ahead leaves out the events that are over
-  by then. "Update row" for Smartsheet is refused with a `row_id`, which was never sent: remove
-  it, and look again at a standing yes for that action. A message that holds the results of all
-  steps at once asks you first when one of them asked an AI, and so do some private changes when
-  an email decides which record they change. If a mail template of yours reads an email's text,
-  check that it still finds what it should, because Recued now reads emails as they are shown.
-- **Two options in one entry of a service file now stop Recued.** If a service file or an app's
-  settings pass "--port 7718" as a single entry, `recued` stops with an error, where it ignored the
-  entry before. Give each option and each value an entry of its own.
-- **The Browser Bridge has a new version, 0.0.18.** Updating Recued does not update the Bridge. Your
-  browser does, once the Chrome Web Store has the new version. These need it: a check just before a
-  click that the button or link is still the one that was read, long tables read in parts, sign-in
-  pages with one box for each digit, waiting reviews that open from the Bridge, and typed recovery
-  words that stay covered.
-- **The hosted app's new controls need this release.** The app at app.recued.com is new for everyone
-  at once. On an older server, what this release adds to it does not work until you update your
-  server: goals, View flow, automation templates and "MCP servers from your AI apps" among them. A
-  few things that worked before wait for the update too, and the page says so: most changes in Yours,
-  saving a Reception page, manual packages under Seller, and a new pack in Kitchen. You can still
-  pause, resume and remove your automations.
+- **Update in this order.** First answer the calendar changes that wait for your yes, because they
+  may not be valid afterwards, and take out of Gmail's Trash what Recued should keep, because the
+  first sync removes those emails and the facts read from them. Then update Recued, and reload it on
+  every computer and phone. Packs and recipes come last: press Update on the Packs page and in
+  Discover. 64 packs need this release. Start with Body signals, Billable Hours and HubSpot, because
+  others build on them. Your own copy of a recipe keeps the old mistakes until you copy the updated
+  one again.
+- **Update your payment packs the same day.** Until then the packs for Klarna, GoCardless, Adyen,
+  Brex, Ramp and Etsy show amounts in cents, and "Subscription Revenue - Chargebee" shows them 100
+  times too high. So did the email of "Send approved Stripe payment exception follow-up" to your
+  customer.
+- **Look at what older recipes saved.** Some sent a value that you had not chosen: look at
+  Squarespace products, Heroku dynos, Zoho campaigns, Gmail vacation replies and shared tasks.
+  Others read an empty number box as 0: look for it in Zoho CRM deals, BigCommerce and Squarespace
+  products and shared tasks. In Expense Ledger, check amounts of zero, exports of more than 200 rows
+  and card dates not written like 2026-12-31. Look for what an AI's changes to Federated Projects
+  left out.
+- **Check the time zone of your server.** It is under Settings → Server → Timezone, often UTC on a
+  rented server. Recipes now use it for "today", "this week" and business hours. Check the bookings
+  that you approved in Reception's Inbox, and what still waits from your emails: their times may be
+  off by the difference to UTC.
+- **Run your HubSpot compliance checks again.** Five of them said that all was fine whatever their
+  AI had found, and "Document Retention Checker" found every document in order. Update them and look
+  at the rules in their settings first. "Insurance Quote Compliance Validator" needs your state's
+  approved rates. Remove "Fair Housing Steering Detector", which judged buyers by their surname.
+- **Switch on again the schedules that had stopped.** 65 recipes, for Asana, ClickUp, GitHub, Jira,
+  Linear, QuickBooks, Trello, Zendesk and others, failed by mistake. After five failures in a row a
+  schedule switches itself off and stays off. Update the recipes, then switch each one on again that
+  says "Stopped after failures" in Automation.
+- **Some workflows will write to people again.** Look at their schedules first. "Send DeepTutor
+  assignment or exam" emails your class again. "Overdue invoice chase" now finds overdue invoices in
+  Xero. Field Service Day Plan emails the customer when severe weather puts a visit on hold. "Chase
+  the missing documents" may remind a client once more.
+- **Some things ask once more, and wait for you.** Some automations that start from an email or an
+  invite, and those of the Bills, Subscriptions, Bookings and Calendar Invites packs, wait until you
+  choose "Always allow" again. For a mailbox connected with IMAP, press "Pin it" under Sender check
+  in Connections. If a scheduled email does not arrive, look at Approvals. Your AI apps may ask
+  again, because many tools have a new name there.
+- **Look through what you allowed for good.** AI apps and customers now get the pack actions that
+  are switched on in their contract. Open each contract on the Contracts page and switch off what it
+  should not have. "Always" now also covers changes to a pack's records and to calendar events, and
+  your yes for "Record your day" also marks bills as paid. An AI that may use only single actions of
+  HubSpot, Rental Book or Invoice Book needs their searches too.
+- **Check what you made yourself.** Press Validate in the recipe editor for each recipe of your own:
+  some are refused now. A script that runs shipped recipes may get an amount as text, such as
+  "€1,250.00", and must give the status, stage or amount that a recipe used to choose. If you made
+  your own app at HubSpot, Pipedrive, Dropbox or SharePoint, add the permissions that Recued's form
+  lists. If a service file passes "--port 7718" as one entry, split it, or `recued` does not start.
 
 ### Added
 
@@ -416,11 +239,202 @@ instead of IDs, and amounts in their own currency.
 
 ### Changed
 
+- **Nearly every shipped recipe and pack has an update.** Many read a service's answer in the wrong
+  place, so a table was empty or a count was wrong, and nothing said so. Others asked for a box that
+  you may leave blank, or showed amounts in cents. Forms, approvals and result pages now use plain
+  words. Recued offers the updates on the Packs page and in Discover: press Update. Nineteen packs
+  that bring other packs in, such as Solo Command Center, may offer updates that they missed. After
+  an update, a schedule that you had allowed for good may ask you once more. A copy that you made of
+  a recipe keeps the old mistakes until you copy the updated one again. "Fill Google Docs template
+  fields" and "Fill Google Slides template fields" now leave a placeholder in the document when you
+  leave its box blank.
+- **Some packs need this release, or another pack first.** Some pages now compare your change with
+  the newest data before they save it, and that works only when the page and the server come from
+  the same release. The new versions of 64 packs, and of 6 recipes that belong to none, need this
+  release, among them Email - Gmail, Commerce - Shopify, Rental Book, Invoice Book, Quote Pipeline
+  and Client Document Intake: an older Recued says so and changes nothing. Update Body signals
+  before Body signals from Apple Health and Body signals from Oura, and Billable Hours before
+  Invoice Book, because the second pack writes into the records of the first. Update HubSpot before
+  "Solo Business Starter - HubSpot + Stripe" and "Solo Revenue Back Office - HubSpot", which are
+  refused until then.
+- **Payment packs show each amount in its own currency.** Until you update them, the packs for
+  Klarna, GoCardless, Adyen, Brex, Ramp and Etsy show amounts in cents, such as "1000 EUR" for
+  €10.00, and the pack "Subscription Revenue - Chargebee" shows them 100 times too high. Update
+  "Send approved Stripe payment exception follow-up" before you send another one: its email gave the
+  customer an amount that was 100 times too high. Two currencies are never added into one total, and
+  an amount whose currency is not known has no sign.
+- **HubSpot reports count more deals, in their own currency.** Their totals change once: 25 reports
+  count up to 1,000 deals or leads, where they counted the oldest 250, and amounts are in the
+  currency of the deal or of your account, no longer always in dollars. To see people's names
+  instead of numbers, add the permission `crm.objects.owners.read` to your HubSpot key or app. The
+  new recipes stop with a message when the HubSpot pack is older. If you allowed only single HubSpot
+  actions, also allow searching deals and contacts. Enter your state's approved rates in "Insurance
+  Quote Compliance Validator", which no longer brings sample rates, and the stages of your own
+  pipeline in "Stage Requirements Checklist". "Deal Risk Snapshot" now asks an AI when it finds a
+  risk; switch AI off in its settings if you don't want that.
+- **A thinking AI model may use more tokens.** It may now write up to 16,000 tokens in one call,
+  where the limit was 4,000 or 8,000, so that its thinking leaves room for the answer. DeepSeek now
+  follows your Thinking setting: Off really stops it, and On makes the model deepseek-chat think,
+  which it did not do before. Leave the setting empty to keep DeepSeek's own default.
+- **A workflow that you start yourself acts at once.** About 250 descriptions said that it would ask
+  you first, and that was not so. They now say what happens. When you run it yourself, it changes or
+  sends at once, unless its AI decided the change. When a chat, an AI app or a schedule runs it,
+  Recued asks you first. To be asked every time, open the action on its pack's Permissions tab and
+  choose Owner, Always.
+- **Four workflows write to people again.** "Send DeepTutor assignment or exam" had stopped before
+  the first email since August, and emails your class again; around the update it may send one twice
+  or skip one. "Overdue invoice chase" never found an overdue invoice in Xero, and now does. Field
+  Service Day Plan puts visits on hold in severe weather, which it never did, and then emails the
+  customer once; to prevent that, clear the customer email or the sending account of the site.
+  "Chase the missing documents" may remind a client once more about a list that you chased before.
+- **Emails to your customers read differently.** An automation's email ends with "Written by an AI
+  assistant." or "Sent by an AI assistant." where it said "our AI assistant". A line of your own
+  stays: set it under Settings on the automation's page. What an AI writes in a shipped workflow
+  ends without a name, unless you put one in Business context. Reminders that Recued words itself no
+  longer say "we" or "us". Update the packs that write to customers, such as the reply desks, the
+  QuickBooks packs, Job Photo Delivery and Client Document Intake. Their emails then leave no gap
+  where something is missing, and a reply says that something was done only when your own
+  information says so.
+- **An AI's email waits for your yes in more cases.** It waits when something in brackets is still
+  to fill in, in any language, also where you had allowed it to go by itself. If a scheduled email
+  does not arrive, look at Approvals. An AI automation also asks when the text holds letters that
+  draw nothing on a screen, and when the sender's address only looks like one you know, such as
+  `paypa1.com`. If you do know that sender, open them in Contacts, choose Edit, then Save. When a
+  colleague answers an approval email with a question, you are told, and the action waits until they
+  answer or you stop it. Before, it was refused when the time ran out. One reply asks less than
+  before: the one that only tells a tenant that a repair is passed on. Set the automation to "Ask
+  every time" if you want to see each one.
+- **Some of your data changes once after the update.** Emails in Gmail's Trash leave Recued at the
+  first sync, with the facts read from them, as they were always meant to. An appointment with a
+  time that you added in Chat, or that an AI app added, was kept on UTC. The first start moves those
+  to your time zone and names them in a notice, so check them. Repeating events on iCloud, Fastmail
+  and other CalDAV calendars, such as "the first Monday" or every other week, move to their right
+  dates; check plans that you made from the old ones. A contact named after an email address is
+  renamed once: "ada.lindqvist" becomes "Ada Lindqvist".
+- **What you change on a bill, booking or invite now stays.** For that, update the Bills,
+  Subscriptions, Bookings and Calendar Invites packs together with Recued. A bill that you corrected
+  or opened again, and an event that you moved or deleted, then stays as you left it when the same
+  email or invite comes again. After the update, choose "Always allow" again for the automations of
+  these packs. A new value over one that you changed always asks. Subscriptions may also ask to add
+  a commitment for a domain, a certificate or a membership that expires.
+- **An automation that starts from an email or an invite may ask once more.** It asks when that
+  email or invite decides which record is changed, as in the automations that propose tasks and
+  commitments or follow up on emails and quotations. Choose "Always allow for this trigger" once,
+  and it runs as before. It also asks each time Recued cannot confirm who sent the email. For a
+  mailbox connected with IMAP, open it under Connections, then Mail, press "Pin it" under Sender
+  check, and send the code that it shows, once. Automations on orders, bills, parcels and bookings
+  now start also when the shop's email leaves a detail out, so a few may ask for the first time.
+  "Turn new form submissions into queue numbers" in Queue Desk asks once more too.
+- **Some automations start, stop or fail in other cases.** A schedule that writes Sunday as 7 now
+  also runs on Sundays. An automation that changes something in Shopify, Wave, Linear or Buffer now
+  fails, with the app's reason, when the app turns the change down; before, it was shown as done.
+  One that saves files tells you about a file it cannot save and keeps running, where it turned
+  itself off. An automation can now start a program that you turned on for yourself, such as a virus
+  scan; one that had stopped for that reason needs switching on again. "Publish one post to your
+  social accounts" posts nothing when Bluesky or Facebook is on without its account. On Windows, a
+  recipe that stopped because a program installed with npm was missing now runs it. Automations on
+  received files, "Extract tasks from mail" and "Triage inbox" leave alone what you send yourself.
+  Approve again a run that you approved before its time, if you set by hand where one of its
+  programs is, or, on Windows, if it uses an MCP server that is started by a program's full path.
+  One whose text holds a date may ask again too.
+- **Recipes follow the time zone of your server.** Check it under Settings → Server → Timezone,
+  above all on a rented server, whose clock is often UTC. If none is saved and your browser's clock
+  differs, Recued asks once which one to use. "Today", "this week", business hours and a time that
+  names no zone are then yours; many recipes counted them in UTC. Something due today is no longer
+  overdue. "Pipeline Metrics" for HubSpot now counts the deals that close in the next 7 and 30 days,
+  where it counted overdue ones, and a receipts packet that you run again for a month can list bills
+  that the first one left out. Meetings, tasks and commitments that Recued proposed from your emails
+  before the update may carry a time that was read as UTC, so check those that still wait. In
+  "Google Calendar daily agenda digest", UTC now means your own zone; type Etc/UTC to keep UTC.
+- **More reminders come, and they come on time.** Reminders for tasks, promises and bookings now
+  come for everything with a date, and at 9:00 AM where only a day is set, instead of at midnight.
+  Alerts before calendar events come on the minute, so you may get some that were skipped before,
+  and an alert saved on an event of Recued's own calendar counts. A birthday from your contacts is
+  named in the reminder; tick Private on it under Yours, Occasions to keep it hidden. Change or turn
+  off each kind in Settings, Approval & notifications.
+- **Some things you allowed for good now change more.** Six recipes that turn a meeting into project
+  work, such as "Turn a Cal.com meeting into project work", now also move a task's deadline. "Start
+  delivery work from a paid Cal.com booking" and "Assess project impact when a Cal.com meeting
+  changes" find work to save again. Your standing yes for "Record your day" now also marks a bill as
+  paid and a booking as completed, and takes something you skipped off the day. "Always" for an AI
+  app or a person's key now covers a recipe's changes to a pack's records and to calendar events,
+  which were refused before. Take a permission back if you want to see each change first.
+- **An AI app and a customer get what their contract switches on.** An AI app or a customer's AI now
+  gets the pack actions that are switched on in its contract, which it was never offered before. An
+  app that you share a pack with also gets the recipes that the pack's author offers to AI, the next
+  time you install, update or share that pack. Open each contract on the Contracts page, look
+  through Actions and Recipes, and switch off what it should not have. The switches now hold for a
+  whole run, also after your yes. A recipe that needs something the contract has off is refused
+  before you are asked; the page lists what each recipe needs. Each key may make 600 calls a minute,
+  where it had 60; to keep 60, set `mcp.calls_per_minute` to 60 under `[runtime]` in `config.toml`.
+- **"Read only" for a pack now also holds for the AI in your own chat.** When you install or update
+  a pack at "Read only", the recipes in it that make or change something are turned off for that AI.
+  Choose "Read + write" to keep them. A recipe that you switched yourself stays as you set it.
+  Removing a pack no longer turns recipes on again for that AI; to turn one off, open the Contracts
+  page, then Self (you), Recipes. If you picked single actions of Rental Book or Invoice Book for an
+  AI, also let it search your customers, units and invoices, because some recipes now need that.
+- **Your AI apps may ask again about things you always allowed.** Many tools have a new name in
+  those apps, because some AI services refuse a name with a dot or a slash, and long names are
+  shorter now. Allow the tools again in the app. In Codex this is most tools, in Claude Code only
+  recipes with a long name. Recued itself now asks before an AI app uses a sign-in code from your
+  email, also on sites and for recipes that you always allow. Answer "Always allow codes from …
+  here" once to stop that for one sender. A mailbox connected with IMAP needs its Sender check
+  pinned first.
+- **Signing in to a service now asks for every permission your packs need.** If you made your own
+  app at HubSpot, Pipedrive, Dropbox or SharePoint, first add the permissions that Recued's form
+  lists to that app. Otherwise the service can refuse the sign-in.
+- **Approval messages now show what will be sent.** The question before a recipe runs lists what
+  your yes sends. So the recipients and the text of an email also appear in the messages that Recued
+  sends you in Telegram, Slack or email. Every approval lists every value that the action sends. A
+  value whose name says that it is a password or a key is hidden.
+- **Workflows hide people from their AI step.** The step now gets a stand-in for each of your
+  contacts, and for every email address and link, also in what a pack or a web page brought. The
+  result has the real ones again. A workflow of your own may ask once more for a yes that you gave
+  before. Settings → Privacy turns the stand-ins off. Update Meeting Secretary and the Meeting
+  Outcomes packs to hide the people of a project by name too. A contact whose whole name is a
+  desk's, such as "Support", is now shown by that word; give it a fuller name to keep it hidden.
+- **A script or a schedule that runs shipped recipes may need a change.** Once updated, many recipes
+  give an amount as text with its currency, such as "€1,250.00", where it was a number, and some
+  results keep their table under `rows`. A recipe that used to choose a status, a stage or an amount
+  for you is refused until the script or schedule gives it. Fleet Money takes a price in full, such
+  as 85.00 instead of cents, and a worker's share in percent, both under new field names. It no
+  longer fills in a share of 50% for a new worker.
+- **The recipes you wrote yourself are checked more strictly.** Open each in the recipe editor and
+  press Validate. A recipe is now refused when it names the vault, or reads your memory without
+  `"requires": ["read_memory"]`. A step stops when it gives a task, a reminder or another record a
+  field that it does not have. A setting left blank is no longer sent, and no longer empties a
+  field; to empty one, write an empty text in the step. This also holds for a saved email draft, and
+  the step then names what stayed. An event needs both its start and its end. A link or a guest that
+  a step did not find no longer takes the others off a record; to take them all off, write an empty
+  list `[]` in the step. An emptied number box and a choice without a default now ask. An amount in
+  cents needs the new step for amounts, or a card shows $125,000.00 for $1,250.00. A step that
+  prints a plain date, such as a due date, needs `"time_zone": "UTC"`, or it can show the day
+  before. An AI step reads a time written out, not as a long number. A filter that names no field
+  now tests each item of a plain list. A read of a day ahead leaves out the events that are over by
+  then. "Update row" for Smartsheet is refused with a `row_id`, which was never sent: remove it, and
+  look again at a standing yes for that action. A message that holds the results of all steps at
+  once asks you first when one of them asked an AI, and so do some private changes when an email
+  decides which record they change. If a mail template of yours reads an email's text, check that it
+  still finds what it should, because Recued now reads emails as they are shown.
+- **Two options in one entry of a service file now stop Recued.** If a service file or an app's
+  settings pass "--port 7718" as a single entry, `recued` stops with an error, where it ignored the
+  entry before. Give each option and each value an entry of its own.
+- **The Browser Bridge has a new version, 0.0.18.** Updating Recued does not update the Bridge. Your
+  browser does, once the Chrome Web Store has the new version. These need it: a check just before a
+  click that the button or link is still the one that was read, long tables read in parts, sign-in
+  pages with one box for each digit, waiting reviews that open from the Bridge, and typed recovery
+  words that stay covered.
+- **The hosted app's new controls need this release.** The app at app.recued.com is new for everyone
+  at once. On an older server, what this release adds to it does not work until you update your
+  server: goals, View flow, automation templates and "MCP servers from your AI apps" among them. A
+  few things that worked before wait for the update too, and the page says so: most changes in
+  Yours, saving a Reception page, manual packages under Seller, and a new pack in Kitchen. You can
+  still pause, resume and remove your automations.
 - **Approvals say what your yes does.** A card says first which fields a change would empty, then
   shows each write, event or email when there are several. One item of a list says as much as a
   single action does: which file, which folder, which people. Codes that no person can read are
-  folded. A schedule's approval says in words what runs and when. An edit that empties a box is
-  now respected, and the value is not sent.
+  folded. A schedule's approval says in words what runs and when. An edit that empties a box is now
+  respected, and the value is not sent.
 - **An email that waits for your yes reads as an email.** You see who it goes to, its subject and
   its text with the paragraphs, in the app and in Telegram, Slack and email. An email written in
   HTML shows its words, with the source folded below. The approval says when a text hides something.
@@ -571,6 +585,35 @@ instead of IDs, and amounts in their own currency.
 
 ### Fixed
 
+- **Recipes change only what you chose.** Fourteen recipes sent a value that you may not have
+  chosen. Look at Squarespace products (made visible, their sale ended), Heroku dynos (set to
+  Standard-1X), Zoho campaigns (set to "Planning"), Gmail vacation replies (the standard text) and
+  shared tasks (priority "low"). In 34 recipes, a number box that nobody had filled in counted as 0.
+  So look for an amount, stock, price, progress or rate of 0 in Zoho CRM deals, in BigCommerce and
+  Squarespace products and in shared tasks.
+- **Expense Ledger exports every row and the right amounts.** Expense Ledger could save a reviewed
+  amount as zero, leave rows out of an export of more than 200, and misread card dates that were not
+  written like 2026-12-31. Update the pack, check those months, and open Match receipts before you
+  export one. If you asked an AI to add people, hours or minutes to a project of Federated Projects,
+  open the project's board and add again what is missing there.
+- **HubSpot compliance checks report what they find.** Five of them said that all was fine whatever
+  their AI had found, and "Document Retention Checker" found every document in order. Update them
+  and run them again. The checks of agency disclosures, marketing assets and compliance filings now
+  use the rules in their settings for every state, so look at those rules first. Remove the two
+  workflows called "Fair Housing Steering Detector" if you installed them. They judged buyers by
+  their surname, and are no longer offered.
+- **A booking keeps the time that its visitor chose.** A booking that you approved in Reception's
+  Inbox may have been saved with a start that is off by the difference between your time zone and
+  UTC: one hour in Paris, eight in Los Angeles, none in London in winter. Compare those bookings
+  with what your visitors asked for. From this release on, a time that you leave alone is saved as
+  the visitor chose it.
+- **Recipes that find nothing to do no longer fail.** 35 recipes that wait until something is
+  finished or answered, for Asana, ClickUp, GitHub, Jira, Linear, Trello, Zendesk and others, failed
+  whenever there was nothing to wait for. 30 more, for Shortcut, Help Scout, QuickBooks, Vercel and
+  others, had stopped since 26.9.20 with a message such as "must be string", or read nothing. After
+  five failures in a row a schedule switches itself off, and it stays off after the update. Update
+  the recipes, then look in Automation for "Stopped after failures" and switch each one on again.
+  Follow-ups that were stuck may then close, each with a notice.
 - **You are told whether an email went out.** One notice says when it certainly did not, and Recued
   asks you only when nobody can know. When Gmail reports that an email did not arrive, Recued knows
   that too. After a mail server was off, an automation tries again at its next time, where it turned
@@ -610,11 +653,11 @@ instead of IDs, and amounts in their own currency.
   link from a school or an office also works when an event repeats every other week, or when the
   calendar was made with Outlook.
 - **A search in mail or the calendar finds what it missed.** `from:` finds what a person sent.
-  Several words, OR, quotation marks, and words with a hyphen or an @ now work. A search with
-  words keeps to its dates, and the next meeting comes first. When a word finds nothing, the AI is
-  told which languages the emails or events are in, and Chat no longer gives a similar email as
-  the answer: it says what it did not find, and what that email leaves open. Asked for the deals
-  of one contact, Recued shows only those.
+  Several words, OR, quotation marks, and words with a hyphen or an @ now work. A search with words
+  keeps to its dates, and the next meeting comes first. When a word finds nothing, the AI is told
+  which languages the emails or events are in, and Chat no longer gives a similar email as the
+  answer: it says what it did not find, and what that email leaves open. Asked for the deals of one
+  contact, Recued shows only those.
 - **You read why a change was refused.** The message ends with the app's own reason, for example
   that a period is closed in QuickBooks or Xero. A refused task, promise or booking says why too,
   and no longer tells you to check your connection. An AI is told each field that a pack's action
