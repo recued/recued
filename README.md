@@ -11,6 +11,11 @@ it. By default, anything that writes, sends, or deletes waits for your yes.
 So an agent can be useful without acting behind your back. Your mail,
 calendar, files, and CRM records stay on a machine you control.
 
+**[Try approving a Claude Code email](https://recued.com/claude-email).**
+You promised a call on Monday. The draft offers a visit on Saturday.
+Decide what to do with the sample, then [see what reached our test mailbox](https://github.com/recued/recued/discussions/3).
+The sample needs no account or installation and sends nothing.
+
 [![A real run, shortened. An AI agent asks Recued to send an email. Recued holds it and shows you an approval card. You click Approve, and only then is the email sent.](.github/assets/recued-approval-gate.gif)](https://recued.com/docs/concepts/grants-and-approvals/)
 
 It works two ways. An AI agent you already use gets in over MCP, through a
